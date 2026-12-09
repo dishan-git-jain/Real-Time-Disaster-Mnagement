@@ -32,16 +32,34 @@ def load_model(model_name: str, weights_path: str, device: torch.device) -> torc
 		raise ValueError(f"Unsupported model: {model_name}")
 	
 	# Load weights
-	checkpoint = torch.load(weights_path, map_location=device)
-	if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
-		# Modern checkpoint format
+	# checkpoint = torch.load(weights_path, map_location=device)
+	# if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
+	# 	# Modern checkpoint format
+	# 	model.load_state_dict(checkpoint['model_state_dict'])
+	# else:
+	# 	# Legacy format (just the model)
+	# 	model.load_state_dict(checkpoint)
+	
+	# model = model.to(device)
+	# model.eval()
+	# return model
+	
+	checkpoint = torch.load(
+		weights_path,
+		map_location=device,
+		weights_only=False
+	)
+
+	if isinstance(checkpoint, torch.nn.Module):
+		model = checkpoint
+	elif isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
 		model.load_state_dict(checkpoint['model_state_dict'])
 	else:
-		# Legacy format (just the model)
 		model.load_state_dict(checkpoint)
-	
+
 	model = model.to(device)
 	model.eval()
+
 	return model
 
 def predict(

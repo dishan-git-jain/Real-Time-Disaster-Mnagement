@@ -1,0 +1,17 @@
+# Virtual environment
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Downloaded runtime detector weights cache (auto-downloaded on first run)
+code/victim_localization/torchvision_cache/
+code/victim_localization/yolov5/weights/yolov5s.pt
+
+# Temporary / IDE files
+.DS_Store
+Thumbs.db
+*.log
