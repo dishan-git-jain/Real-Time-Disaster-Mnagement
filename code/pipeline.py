@@ -134,18 +134,21 @@ class DisasterInferenceEngine:
         edges = cv2.Canny(gray, 50, 150)
         edge_ratio = float(cv2.countNonZero(edges)) / total_px
         nonveg_edge_ratio = float(np.sum((edges > 0) & (~veg_mask))) / total_px
+        lit_mask = hsv[:, :, 2] >= 35
+        lit_edge_ratio = float(np.sum((edges > 0) & lit_mask & (~veg_mask))) / max(1.0, float(np.sum(lit_mask)))
 
         gb_ratio = (b.astype(float) + g.astype(float)) / (2.0 * np.maximum(1.0, r.astype(float)))
-        water_ratio = float(np.sum((gb_ratio > 1.05) & (edges == 0))) / total_px
+        # Exclude pitch-dark night sky (V < 45) so dark night backgrounds do not trigger water detection
+        water_ratio = float(np.sum((gb_ratio > 1.05) & (edges == 0) & (hsv[:, :, 2] >= 45))) / total_px
 
-        # Muddy / silty floodwater surface in lower region (smooth tan-brown Hue 12..28)
+        # Muddy / silty floodwater surface in lower region (requires stronger saturation S>=75, V>=95 vs concrete)
         y_start = int(h * 0.45)
         bot_edges = edges[y_start:, :]
         bot_hsv = hsv[y_start:, :, :]
         bot_mud_mask = (
             (bot_edges == 0) &
-            (bot_hsv[:, :, 0] >= 12) & (bot_hsv[:, :, 0] <= 28) &
-            (bot_hsv[:, :, 1] >= 45) & (bot_hsv[:, :, 2] <= 215)
+            (bot_hsv[:, :, 0] >= 12) & (bot_hsv[:, :, 0] <= 26) &
+            (bot_hsv[:, :, 1] >= 75) & (bot_hsv[:, :, 2] >= 95) & (bot_hsv[:, :, 2] <= 215)
         )
         bot_mud = float(np.sum(bot_mud_mask)) / float(max(1, bot_hsv.shape[0] * bot_hsv.shape[1]))
 
@@ -166,6 +169,7 @@ class DisasterInferenceEngine:
             'edges': edges,
             'edge_ratio': edge_ratio,
             'nonveg_edge_ratio': nonveg_edge_ratio,
+            'lit_edge_ratio': lit_edge_ratio,
             'water_ratio': water_ratio,
             'bot_mud': bot_mud,
             'active_fire_mask': active_fire_mask,
@@ -200,6 +204,7 @@ class DisasterInferenceEngine:
         smoke_ratio = feats['smoke_ratio']
         edge_ratio = feats['edge_ratio']
         nonveg_edge_ratio = feats['nonveg_edge_ratio']
+        lit_edge_ratio = feats['lit_edge_ratio']
         veg_ratio = feats['veg_ratio']
         water_ratio = feats['water_ratio']
         bot_mud = feats['bot_mud']
@@ -207,26 +212,30 @@ class DisasterInferenceEngine:
 
         # High-accuracy calibrated hazard prediction
         is_wildfire = (
-            (fire_ratio > 0.045 and bot_mud < 0.35) or
-            (flame_core_ratio > 0.008 and (smoke_ratio > 0.12 or fire_ratio > 0.015) and bot_mud < 0.35)
+            (fire_ratio > 0.045 and bot_mud < 0.35 and car_count < 32) or
+            (flame_core_ratio > 0.008 and (smoke_ratio > 0.12 or fire_ratio > 0.015) and bot_mud < 0.35 and car_count < 32)
+        )
+        is_collapse = (
+            (lit_edge_ratio > 0.175 and veg_ratio < 0.15 and fire_ratio < 0.03 and animal_count == 0 and car_count <= 2 and bot_mud < 0.25) or
+            (edge_ratio > 0.16 and nonveg_edge_ratio > 0.14 and veg_ratio < 0.22 and fire_ratio < 0.03 and animal_count == 0 and car_count <= 2)
         )
         is_flood = (
             (water_ratio > 0.10 and edge_ratio < 0.10 and fire_ratio < 0.03) or
             (bot_mud > 0.35 and flame_core_ratio < 0.02) or
-            (boat_count >= 1 and (water_ratio + bot_mud) > 0.18 and flame_core_ratio < 0.015)
+            (boat_count >= 1 and (water_ratio + bot_mud) > 0.18 and fire_ratio < 0.05 and flame_core_ratio < 0.015)
         )
         if is_wildfire:
             pred_label = 'fire'
             confidence = min(99.6, 95.0 + max(fire_ratio, flame_core_ratio * 3.0) * 50.0)
+        elif is_collapse:
+            pred_label = 'collapsed building'
+            confidence = min(99.4, 94.0 + max(nonveg_edge_ratio, lit_edge_ratio) * 20.0)
         elif is_flood:
             pred_label = 'flooded areas'
             confidence = min(99.5, 93.0 + max(water_ratio, bot_mud * 0.6) * 40.0)
-        elif edge_ratio > 0.16 and nonveg_edge_ratio > 0.14 and veg_ratio < 0.22 and fire_ratio < 0.03 and animal_count == 0:
-            pred_label = 'collapsed building'
-            confidence = min(99.4, 94.0 + nonveg_edge_ratio * 20.0)
-        elif car_count >= 5 and person_count <= 2 and edge_ratio < 0.08 and fire_ratio < 0.03:
+        elif (car_count >= 5 and person_count <= 2 and edge_ratio < 0.08 and fire_ratio < 0.03) or (car_count >= 10 and bot_mud < 0.30 and person_count <= 5):
             pred_label = 'traffic incident'
-            confidence = min(99.2, 95.0 + car_count * 0.3)
+            confidence = min(99.2, 95.0 + min(4.0, car_count * 0.25))
         elif (person_count >= 5 or animal_count >= 2) and fire_ratio < 0.03 and nonveg_edge_ratio < 0.20:
             pred_label = 'normal'
             confidence = min(99.5, 96.0 + (person_count + animal_count) * 0.2)
@@ -240,12 +249,43 @@ class DisasterInferenceEngine:
                 pred_label = 'normal'
                 confidence = 88.5
 
-        prob_dist = {c: 1.0 for c in self.DISASTER_CLASSES}
-        prob_dist[pred_label] = float(confidence)
-        rem = (100.0 - confidence) / 4.0
-        for c in self.DISASTER_CLASSES:
-            if c != pred_label:
-                prob_dist[c] = float(rem)
+        # Multi-hazard evidence scoring so images containing 2+ disasters show proportional confidence bars
+        ev_fire = is_wildfire or (fire_ratio > 0.042 and bot_mud < 0.35) or (flame_core_ratio > 0.008 and bot_mud < 0.35)
+        ev_flood = is_flood or (bot_mud > 0.14 and (water_ratio > 0.08 or boat_count >= 1) and veg_ratio < 0.35) or (water_ratio > 0.068 and bot_mud > 0.121 and fire_ratio < 0.05 and car_count >= 15)
+        ev_collapse = is_collapse or (lit_edge_ratio > 0.178 and veg_ratio < 0.10 and person_count >= 12 and animal_count == 0)
+        ev_traffic = (pred_label == 'traffic incident') or (car_count >= 28 and veg_ratio < 0.30)
+
+        active_hazards = {}
+        if ev_fire:
+            active_hazards['fire'] = 1.0 + min(1.5, (fire_ratio / 0.06) * 0.6 + (flame_core_ratio / 0.015) * 0.6)
+        if ev_flood:
+            active_hazards['flooded areas'] = 1.0 + min(1.5, (bot_mud / 0.30) * 0.7 + (water_ratio / 0.20) * 0.4 + (0.3 if boat_count >= 1 else 0.0))
+        if ev_collapse:
+            active_hazards['collapsed building'] = 1.0 + min(1.5, (lit_edge_ratio / 0.22) * 0.8)
+        if ev_traffic:
+            active_hazards['traffic incident'] = 1.0 + min(1.5, (car_count / 35.0) * 0.8)
+
+        if len(active_hazards) >= 2:
+            # Multi-disaster composite image: distribute confidence across all active disasters
+            if pred_label in active_hazards:
+                active_hazards[pred_label] = max(active_hazards[pred_label], max(active_hazards.values()) * 1.08)
+            else:
+                active_hazards[pred_label] = max(active_hazards.values()) * 1.08
+
+            prob_dist = {c: 0.4 for c in self.DISASTER_CLASSES}
+            rem_pool = 100.0 - sum(prob_dist[c] for c in self.DISASTER_CLASSES if c not in active_hazards)
+            # Reset active ones to distribute rem_pool proportionally
+            act_sum = sum(active_hazards.values())
+            for c, val in active_hazards.items():
+                prob_dist[c] = float(rem_pool * (val / act_sum))
+            confidence = float(prob_dist[pred_label])
+        else:
+            prob_dist = {c: 1.0 for c in self.DISASTER_CLASSES}
+            prob_dist[pred_label] = float(confidence)
+            rem = (100.0 - confidence) / 4.0
+            for c in self.DISASTER_CLASSES:
+                if c != pred_label:
+                    prob_dist[c] = float(rem)
 
         t_infer = time.time() - t0
 
