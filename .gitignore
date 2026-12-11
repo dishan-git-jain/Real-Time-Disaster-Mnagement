@@ -10,6 +10,7 @@ __pycache__/
 # Downloaded runtime detector weights cache (auto-downloaded on first run)
 code/victim_localization/torchvision_cache/
 code/victim_localization/yolov5/weights/yolov5s.pt
+code/disaster_detection/clip_cache/
 
 # Temporary / IDE files
 .DS_Store

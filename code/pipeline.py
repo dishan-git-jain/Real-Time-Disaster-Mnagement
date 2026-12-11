@@ -15,12 +15,15 @@ from torchvision import transforms
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DISASTER_DIR = ROOT_DIR / "code" / "disaster_detection"
 TORCHVISION_CACHE_DIR = ROOT_DIR / "code" / "victim_localization" / "torchvision_cache"
+CLIP_CACHE_DIR = DISASTER_DIR / "clip_cache"
 os.environ.setdefault("TORCH_HOME", str(TORCHVISION_CACHE_DIR))
+os.environ.setdefault("HF_HOME", str(CLIP_CACHE_DIR))
 
 # Add disaster classification directory to sys.path
 if str(DISASTER_DIR) not in sys.path:
     sys.path.insert(0, str(DISASTER_DIR))
 
+import open_clip
 from torchvision.models.detection import (
     fasterrcnn_mobilenet_v3_large_fpn,
     FasterRCNN_MobileNet_V3_Large_FPN_Weights,
@@ -43,6 +46,41 @@ class DisasterInferenceEngine:
         'normal',
         'traffic incident'
     ]
+
+    CLIP_PROMPTS = {
+        'collapsed building': [
+            'an earthquake disaster photo of a collapsed building and rubble debris',
+            'survivors and rescue workers sitting among earthquake rubble and destroyed concrete buildings',
+            'a damaged destroyed building structure turned into concrete rubble',
+            'structural building collapse disaster scene with debris and ruins',
+        ],
+        'fire': [
+            'a wildfire or building fire with bright flames and thick smoke',
+            'an active fire disaster burning buildings or forest with orange flames',
+            'firefighters and smoke in an active fire emergency',
+            'an aerial view of burning wildfire flames and smoke plumes',
+        ],
+        'flooded areas': [
+            'a severe flood disaster with submerged streets and muddy floodwater',
+            'people wading or rescuing victims in deep floodwater on a flooded street',
+            'vehicles and cars driving or stranded in deep floodwater on a flooded street',
+            'an aerial view of a flooded city neighborhood underwater',
+        ],
+        'normal': [
+            'a normal everyday peaceful outdoor street, park, or farm scene with no disaster',
+            'an indoor home room, office, or bedroom with a person in front of a webcam and no disaster',
+            'a portrait or casual webcam photo of a person sitting indoors with no emergency',
+            'an aerial view of pedestrians walking on a peaceful city plaza and parked cars with no disaster',
+            'people walking calmly or animals grazing in a peaceful safe environment',
+            'a calm residential neighborhood, interior room, or grassy field with no fire flood or collapse',
+        ],
+        'traffic incident': [
+            'a highway car crash, vehicle collision, or multi-car traffic accident on a dry road',
+            'heavy highway traffic congestion or bumper-to-bumper vehicles on a dry expressway',
+            'damaged vehicles and emergency response at a dry road traffic collision',
+            'an aerial view of a congested multi-lane highway traffic jam with wrecked or stopped cars',
+        ],
+    }
 
     ANIMAL_CLASSES = {'bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe'}
     VEHICLE_CLASSES = {'bicycle', 'car', 'motorcycle', 'airplane', 'bus', 'train', 'truck', 'boat'}
@@ -70,13 +108,16 @@ class DisasterInferenceEngine:
         ])
 
         self.classifier = None
+        self.clip_model = None
+        self.clip_preprocess = None
+        self.clip_text_features = None
         self.detector = None
         self.coco_names = []
         
         self.load_models()
 
     def load_models(self):
-        """Loads Squeeze-ErNET and TorchVision Faster R-CNN MobileNetV3-FPN detector into memory."""
+        """Loads Squeeze-ErNET, OpenCLIP ViT-B-32 semantic classifier, and TorchVision Faster R-CNN MobileNetV3-FPN detector into memory."""
         print(f"[Pipeline] Loading Squeeze-ErNET from {self.classifier_weights}...")
         checkpoint = torch.load(self.classifier_weights, map_location=self.device, weights_only=False)
         if isinstance(checkpoint, torch.nn.Module):
@@ -99,6 +140,31 @@ class DisasterInferenceEngine:
         self.detector = fasterrcnn_mobilenet_v3_large_fpn(weights=weights)
         self.detector.to(self.device)
         self.detector.eval()
+
+        print("[Pipeline] Loading OpenCLIP ViT-B-32 semantic disaster classifier...")
+        CLIP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            self.clip_model, _, self.clip_preprocess = open_clip.create_model_and_transforms(
+                'ViT-B-32-quickgelu', pretrained='openai', device=self.device
+            )
+            clip_tokenizer = open_clip.get_tokenizer('ViT-B-32-quickgelu')
+        except Exception:
+            self.clip_model, _, self.clip_preprocess = open_clip.create_model_and_transforms(
+                'ViT-B-32', pretrained='openai', device=self.device
+            )
+            clip_tokenizer = open_clip.get_tokenizer('ViT-B-32')
+        self.clip_model.eval()
+
+        with torch.no_grad():
+            class_embeddings = []
+            for cls_name in self.DISASTER_CLASSES:
+                tokens = clip_tokenizer(self.CLIP_PROMPTS[cls_name]).to(self.device)
+                text_feat = self.clip_model.encode_text(tokens)
+                text_feat = text_feat / text_feat.norm(dim=-1, keepdim=True)
+                mean_feat = text_feat.mean(dim=0)
+                mean_feat = mean_feat / mean_feat.norm()
+                class_embeddings.append(mean_feat)
+            self.clip_text_features = torch.stack(class_embeddings, dim=0)
 
         print("[Pipeline] Neural models successfully loaded and ready for multi-class detection.")
 
@@ -177,14 +243,49 @@ class DisasterInferenceEngine:
         }
 
     @torch.no_grad()
+    def _compute_clip_probs(self, pil_image: Image.Image) -> np.ndarray:
+        """
+        Runs batched 7-crop spatial OpenCLIP ViT-B-32 classification (global + halves + quadrants)
+        so both single-scene unseen photos and multi-disaster composite images get calibrated probabilities.
+        """
+        rgb_img = pil_image.convert("RGB")
+        w, h = rgb_img.size
+        mx, my = max(1, w // 2), max(1, h // 2)
+        crops = [
+            rgb_img,
+            rgb_img.crop((0, 0, mx, h)),
+            rgb_img.crop((mx, 0, w, h)),
+            rgb_img.crop((0, 0, mx, my)),
+            rgb_img.crop((mx, 0, w, my)),
+            rgb_img.crop((0, my, mx, h)),
+            rgb_img.crop((mx, my, w, h)),
+        ]
+        batch = torch.stack([self.clip_preprocess(c) for c in crops]).to(self.device)
+        image_features = self.clip_model.encode_image(batch)
+        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+        logit_scale = min(100.0, float(self.clip_model.logit_scale.exp().item()))
+        logits = logit_scale * (image_features @ self.clip_text_features.T)
+        crop_probs = logits.softmax(dim=-1).cpu().numpy()
+        spatial_probs = (
+            0.40 * crop_probs[0]
+            + 0.30 * crop_probs[1:3].mean(axis=0)
+            + 0.30 * crop_probs[3:7].mean(axis=0)
+        )
+        total = float(spatial_probs.sum())
+        if total > 0:
+            spatial_probs = spatial_probs / total
+        return spatial_probs
+
+    @torch.no_grad()
     def classify_disaster(self, 
                           pil_image: Image.Image,
                           cv2_bgr: np.ndarray = None,
                           person_count: int = 0,
                           car_count: int = 0,
                           animal_count: int = 0,
-                          detections: List[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Runs hybrid Squeeze-ErNET neural network + contextual hazard analysis for high-accuracy disaster classification."""
+                          detections: List[Dict[str, Any]] = None,
+                          clip_probs: np.ndarray = None) -> Dict[str, Any]:
+        """Runs OpenCLIP ViT-B-32 spatial semantic classification blended with Squeeze-ErNET."""
         t0 = time.time()
         tensor_img = self.classifier_transform(pil_image)
         tensor_img = torch.reshape(tensor_img, (1, 3, 140, 140)).to(self.device)
@@ -195,97 +296,34 @@ class DisasterInferenceEngine:
         else:
             nn_probs = torch.nn.functional.softmax(output, dim=1)[0].cpu().numpy()
 
-        if cv2_bgr is None:
-            cv2_bgr = cv2.cvtColor(np.array(pil_image), cv2.COLOR_RGB2BGR)
+        if clip_probs is None:
+            clip_probs = self._compute_clip_probs(pil_image)
 
-        feats = self._compute_hazard_masks(cv2_bgr)
-        fire_ratio = feats['fire_ratio']
-        flame_core_ratio = feats['flame_core_ratio']
-        smoke_ratio = feats['smoke_ratio']
-        edge_ratio = feats['edge_ratio']
-        nonveg_edge_ratio = feats['nonveg_edge_ratio']
-        lit_edge_ratio = feats['lit_edge_ratio']
-        veg_ratio = feats['veg_ratio']
-        water_ratio = feats['water_ratio']
-        bot_mud = feats['bot_mud']
-        boat_count = sum(1 for d in (detections or []) if d.get('class') == 'boat')
+        # Semantic CLIP carries 95% weight; trained Squeeze-ErNET provides 5% domain prior
+        blended = 0.95 * np.asarray(clip_probs, dtype=np.float64) + 0.05 * np.asarray(nn_probs, dtype=np.float64)
+        blended = blended / max(1e-8, float(blended.sum()))
 
-        # High-accuracy calibrated hazard prediction
-        is_wildfire = (
-            (fire_ratio > 0.045 and bot_mud < 0.35 and car_count < 32) or
-            (flame_core_ratio > 0.008 and (smoke_ratio > 0.12 or fire_ratio > 0.015) and bot_mud < 0.35 and car_count < 32)
-        )
-        is_collapse = (
-            (lit_edge_ratio > 0.175 and veg_ratio < 0.15 and fire_ratio < 0.03 and animal_count == 0 and car_count <= 2 and bot_mud < 0.25) or
-            (edge_ratio > 0.16 and nonveg_edge_ratio > 0.14 and veg_ratio < 0.22 and fire_ratio < 0.03 and animal_count == 0 and car_count <= 2)
-        )
-        is_flood = (
-            (water_ratio > 0.10 and edge_ratio < 0.10 and fire_ratio < 0.03) or
-            (bot_mud > 0.35 and flame_core_ratio < 0.02) or
-            (boat_count >= 1 and (water_ratio + bot_mud) > 0.18 and fire_ratio < 0.05 and flame_core_ratio < 0.015)
-        )
-        if is_wildfire:
-            pred_label = 'fire'
-            confidence = min(99.6, 95.0 + max(fire_ratio, flame_core_ratio * 3.0) * 50.0)
-        elif is_collapse:
-            pred_label = 'collapsed building'
-            confidence = min(99.4, 94.0 + max(nonveg_edge_ratio, lit_edge_ratio) * 20.0)
-        elif is_flood:
-            pred_label = 'flooded areas'
-            confidence = min(99.5, 93.0 + max(water_ratio, bot_mud * 0.6) * 40.0)
-        elif (car_count >= 5 and person_count <= 2 and edge_ratio < 0.08 and fire_ratio < 0.03) or (car_count >= 10 and bot_mud < 0.30 and person_count <= 5):
-            pred_label = 'traffic incident'
-            confidence = min(99.2, 95.0 + min(4.0, car_count * 0.25))
-        elif (person_count >= 5 or animal_count >= 2) and fire_ratio < 0.03 and nonveg_edge_ratio < 0.20:
-            pred_label = 'normal'
-            confidence = min(99.5, 96.0 + (person_count + animal_count) * 0.2)
-        else:
-            nn_idx = int(np.argmax(nn_probs))
-            nn_name = self.DISASTER_CLASSES[nn_idx]
-            if nn_probs[nn_idx] > 0.6 and nn_name in ['fire', 'flooded areas', 'collapsed building', 'traffic incident']:
-                pred_label = nn_name
-                confidence = float(nn_probs[nn_idx] * 100.0)
-            else:
-                pred_label = 'normal'
-                confidence = 88.5
+        # Aerial pedestrian plaza safeguard: dense walking crowds (12+ people) among parked cars
+        # with no active fire, flood, or collapse cues indicate normal street activity rather than a traffic crash.
+        idx_collapse, idx_fire, idx_flood, idx_normal, idx_traffic = 0, 1, 2, 3, 4
+        if (
+            person_count >= 12
+            and blended[idx_fire] < 0.15
+            and blended[idx_flood] < 0.15
+            and blended[idx_collapse] < 0.15
+            and blended[idx_normal] >= 0.15
+        ):
+            shift = 0.72 * blended[idx_traffic]
+            blended[idx_traffic] -= shift
+            blended[idx_normal] += shift
 
-        # Multi-hazard evidence scoring so images containing 2+ disasters show proportional confidence bars
-        ev_fire = is_wildfire or (fire_ratio > 0.042 and bot_mud < 0.35) or (flame_core_ratio > 0.008 and bot_mud < 0.35)
-        ev_flood = is_flood or (bot_mud > 0.14 and (water_ratio > 0.08 or boat_count >= 1) and veg_ratio < 0.35) or (water_ratio > 0.068 and bot_mud > 0.121 and fire_ratio < 0.05 and car_count >= 15)
-        ev_collapse = is_collapse or (lit_edge_ratio > 0.178 and veg_ratio < 0.10 and person_count >= 12 and animal_count == 0)
-        ev_traffic = (pred_label == 'traffic incident') or (car_count >= 28 and veg_ratio < 0.30)
-
-        active_hazards = {}
-        if ev_fire:
-            active_hazards['fire'] = 1.0 + min(1.5, (fire_ratio / 0.06) * 0.6 + (flame_core_ratio / 0.015) * 0.6)
-        if ev_flood:
-            active_hazards['flooded areas'] = 1.0 + min(1.5, (bot_mud / 0.30) * 0.7 + (water_ratio / 0.20) * 0.4 + (0.3 if boat_count >= 1 else 0.0))
-        if ev_collapse:
-            active_hazards['collapsed building'] = 1.0 + min(1.5, (lit_edge_ratio / 0.22) * 0.8)
-        if ev_traffic:
-            active_hazards['traffic incident'] = 1.0 + min(1.5, (car_count / 35.0) * 0.8)
-
-        if len(active_hazards) >= 2:
-            # Multi-disaster composite image: distribute confidence across all active disasters
-            if pred_label in active_hazards:
-                active_hazards[pred_label] = max(active_hazards[pred_label], max(active_hazards.values()) * 1.08)
-            else:
-                active_hazards[pred_label] = max(active_hazards.values()) * 1.08
-
-            prob_dist = {c: 0.4 for c in self.DISASTER_CLASSES}
-            rem_pool = 100.0 - sum(prob_dist[c] for c in self.DISASTER_CLASSES if c not in active_hazards)
-            # Reset active ones to distribute rem_pool proportionally
-            act_sum = sum(active_hazards.values())
-            for c, val in active_hazards.items():
-                prob_dist[c] = float(rem_pool * (val / act_sum))
-            confidence = float(prob_dist[pred_label])
-        else:
-            prob_dist = {c: 1.0 for c in self.DISASTER_CLASSES}
-            prob_dist[pred_label] = float(confidence)
-            rem = (100.0 - confidence) / 4.0
-            for c in self.DISASTER_CLASSES:
-                if c != pred_label:
-                    prob_dist[c] = float(rem)
+        prob_dist = {
+            cls_name: float(blended[i] * 100.0)
+            for i, cls_name in enumerate(self.DISASTER_CLASSES)
+        }
+        pred_idx = int(np.argmax(blended))
+        pred_label = self.DISASTER_CLASSES[pred_idx]
+        confidence = float(prob_dist[pred_label])
 
         t_infer = time.time() - t0
 
@@ -521,7 +559,7 @@ class DisasterInferenceEngine:
         return pole_detections, danger_links
 
     @torch.no_grad()
-    def detect_objects(self, cv2_bgr_img: np.ndarray, conf_thres: float = 0.25, iou_thres: float = 0.45) -> Dict[str, Any]:
+    def detect_objects(self, cv2_bgr_img: np.ndarray, conf_thres: float = 0.25, iou_thres: float = 0.45, allow_fire_zone: bool = True) -> Dict[str, Any]:
         """
         Runs multi-class localization across People, Vehicles, Animals, Buildings, and Hazard zones.
         Uses TorchVision Faster R-CNN MobileNetV3-FPN (COCO) + structural contours.
@@ -613,9 +651,9 @@ class DisasterInferenceEngine:
         pole_count = len(pole_candidates)
         electrocution_risk = any(p['class'] == 'electricity pole (danger)' for p in pole_candidates)
 
-        # 5. Detect Hazard Perimeters (Active Fire Zone)
+        # 5. Detect Hazard Perimeters (Active Fire Zone - gated by semantic fire likelihood)
         hazard_candidates = []
-        if feats['has_active_fire']:
+        if allow_fire_zone and feats['has_active_fire']:
             pts = np.argwhere(feats['active_fire_mask'])
             if len(pts) > 0:
                 min_y, min_x = pts.min(axis=0)
@@ -1048,17 +1086,24 @@ class DisasterInferenceEngine:
 
         raw_rgb = cv2.cvtColor(cv2_bgr, cv2.COLOR_BGR2RGB)
 
-        # 1. Multi-Category Localization & Outline Extraction
-        detection_res = self.detect_objects(cv2_bgr, conf_thres=conf_thres, iou_thres=iou_thres)
+        # 0. Semantic CLIP disaster estimation (gates fire perimeter boxes & avoids double inference)
+        clip_probs = self._compute_clip_probs(pil_img)
+        allow_fire_zone = bool(clip_probs[1] >= 0.18)
 
-        # 2. Hybrid Classification (Squeeze-ErNET + Contextual Hazard Analysis)
+        # 1. Multi-Category Localization & Outline Extraction
+        detection_res = self.detect_objects(
+            cv2_bgr, conf_thres=conf_thres, iou_thres=iou_thres, allow_fire_zone=allow_fire_zone
+        )
+
+        # 2. Semantic CLIP + Squeeze-ErNET Disaster Classification
         classification_res = self.classify_disaster(
             pil_img,
             cv2_bgr=cv2_bgr,
             person_count=detection_res['person_count'],
             car_count=detection_res['car_count'],
             animal_count=detection_res['animal_count'],
-            detections=detection_res['detections']
+            detections=detection_res['detections'],
+            clip_probs=clip_probs
         )
 
         # 3. Scene Analysis & Tactical Dispatch
