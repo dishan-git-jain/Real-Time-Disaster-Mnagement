@@ -102,12 +102,83 @@ class DisasterInferenceEngine:
 
         print("[Pipeline] Neural models successfully loaded and ready for multi-class detection.")
 
+    def _compute_hazard_masks(self, cv2_bgr: np.ndarray) -> Dict[str, Any]:
+        """Computes shared vegetation, flame, smoke, edge, and water masks."""
+        h, w = cv2_bgr.shape[:2]
+        total_px = float(max(1, h * w))
+        hsv = cv2.cvtColor(cv2_bgr, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(cv2_bgr, cv2.COLOR_BGR2GRAY)
+        b = cv2_bgr[:, :, 0].astype(int)
+        g = cv2_bgr[:, :, 1].astype(int)
+        r = cv2_bgr[:, :, 2].astype(int)
+
+        veg_mask = (
+            (hsv[:, :, 0] >= 25) & (hsv[:, :, 0] <= 98) &
+            (hsv[:, :, 1] >= 28) & (hsv[:, :, 2] >= 20) &
+            (g >= r - 8) & (g > b + 3)
+        )
+        veg_ratio = float(np.sum(veg_mask)) / total_px
+
+        diff = r - np.maximum(g, b)
+        is_red_orange_hue = (hsv[:, :, 0] <= 14) | (hsv[:, :, 0] >= 165)
+        fire_hue_ratio = float(np.sum((diff > 30) & is_red_orange_hue)) / total_px
+        fire_mask = (diff > 35) & (r > 140) & is_red_orange_hue
+
+        flame_glow = (r > 215) & ((r - b) > 95) & ((r - g) > 30) & (hsv[:, :, 1] > 120)
+        flame_hot = (r > 195) & ((r - b) > 105) & ((r - g) > 45) & (hsv[:, :, 1] > 140)
+        flame_core_mask = flame_glow | flame_hot
+        flame_core_ratio = float(np.sum(flame_core_mask)) / total_px
+
+        smoke_ratio = float(np.sum((hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 130))) / total_px
+
+        edges = cv2.Canny(gray, 50, 150)
+        edge_ratio = float(cv2.countNonZero(edges)) / total_px
+        nonveg_edge_ratio = float(np.sum((edges > 0) & (~veg_mask))) / total_px
+
+        gb_ratio = (b.astype(float) + g.astype(float)) / (2.0 * np.maximum(1.0, r.astype(float)))
+        water_ratio = float(np.sum((gb_ratio > 1.05) & (edges == 0))) / total_px
+
+        # Muddy / silty floodwater surface in lower region (smooth tan-brown Hue 12..28)
+        y_start = int(h * 0.45)
+        bot_edges = edges[y_start:, :]
+        bot_hsv = hsv[y_start:, :, :]
+        bot_mud_mask = (
+            (bot_edges == 0) &
+            (bot_hsv[:, :, 0] >= 12) & (bot_hsv[:, :, 0] <= 28) &
+            (bot_hsv[:, :, 1] >= 45) & (bot_hsv[:, :, 2] <= 215)
+        )
+        bot_mud = float(np.sum(bot_mud_mask)) / float(max(1, bot_hsv.shape[0] * bot_hsv.shape[1]))
+
+        active_fire_mask = fire_mask | flame_core_mask
+        has_active_fire = (
+            (float(np.sum(fire_mask)) / total_px > 0.03) or
+            (flame_core_ratio > 0.008 and bot_mud < 0.30)
+        )
+
+        return {
+            'hsv': hsv,
+            'gray': gray,
+            'veg_mask': veg_mask,
+            'veg_ratio': veg_ratio,
+            'fire_ratio': fire_hue_ratio,
+            'flame_core_ratio': flame_core_ratio,
+            'smoke_ratio': smoke_ratio,
+            'edges': edges,
+            'edge_ratio': edge_ratio,
+            'nonveg_edge_ratio': nonveg_edge_ratio,
+            'water_ratio': water_ratio,
+            'bot_mud': bot_mud,
+            'active_fire_mask': active_fire_mask,
+            'has_active_fire': has_active_fire,
+        }
+
     @torch.no_grad()
     def classify_disaster(self, 
                           pil_image: Image.Image,
                           cv2_bgr: np.ndarray = None,
                           person_count: int = 0,
                           car_count: int = 0,
+                          animal_count: int = 0,
                           detections: List[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Runs hybrid Squeeze-ErNET neural network + contextual hazard analysis for high-accuracy disaster classification."""
         t0 = time.time()
@@ -115,7 +186,6 @@ class DisasterInferenceEngine:
         tensor_img = torch.reshape(tensor_img, (1, 3, 140, 140)).to(self.device)
 
         output = self.classifier(tensor_img)
-        # Squeeze_ErNET already has Softmax in its forward(); check before applying
         if torch.allclose(output.sum(dim=1), torch.tensor([1.0], device=self.device), atol=1e-2):
             nn_probs = output[0].cpu().numpy()
         else:
@@ -124,61 +194,43 @@ class DisasterInferenceEngine:
         if cv2_bgr is None:
             cv2_bgr = cv2.cvtColor(np.array(pil_image), cv2.COLOR_RGB2BGR)
 
-        h, w = cv2_bgr.shape[:2]
-        total_px = float(max(1, h * w))
-        hsv = cv2.cvtColor(cv2_bgr, cv2.COLOR_BGR2HSV)
-        gray = cv2.cvtColor(cv2_bgr, cv2.COLOR_BGR2GRAY)
-
-        # 1. Fire signature: R channel significantly exceeds max(G, B) OR bright orange flame core + smoke
-        diff = cv2_bgr[:, :, 2].astype(int) - np.maximum(cv2_bgr[:, :, 1], cv2_bgr[:, :, 0]).astype(int)
-        fire_ratio = float(np.sum(diff > 30)) / total_px
-        flame_core_ratio = float(np.sum(
-            (cv2_bgr[:, :, 2] > 170) &
-            ((cv2_bgr[:, :, 2].astype(int) - cv2_bgr[:, :, 0].astype(int)) > 60) &
-            (hsv[:, :, 1] > 90)
-        )) / total_px
-        smoke_ratio = float(np.sum((hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 130))) / total_px
-
-        # 2. Structural Edge roughness (rubble / building collapse)
-        edges = cv2.Canny(gray, 50, 150)
-        edge_ratio = float(cv2.countNonZero(edges)) / total_px
-
-        # 3. Water surface (green-blue dominant over red without high-frequency edges)
-        gb_ratio = (cv2_bgr[:, :, 0].astype(float) + cv2_bgr[:, :, 1].astype(float)) / (2.0 * np.maximum(1.0, cv2_bgr[:, :, 2].astype(float)))
-        water_ratio = float(np.sum((gb_ratio > 1.05) & (edges == 0))) / total_px
-
-        # 4. Traffic clustering (cars close together)
-        traffic_clustering = 0
-        if detections and len(detections) >= 2:
-            car_boxes = [d['box'] for d in detections if d.get('class') == 'car']
-            if len(car_boxes) >= 2:
-                centers = [((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0) for b in car_boxes]
-                for i in range(len(centers)):
-                    for j in range(i + 1, len(centers)):
-                        dist = np.hypot(centers[i][0] - centers[j][0], centers[i][1] - centers[j][1])
-                        avg_w = (car_boxes[i][2] - car_boxes[i][0] + car_boxes[j][2] - car_boxes[j][0]) / 2.0
-                        if dist < avg_w * 2.2:
-                            traffic_clustering += 1
+        feats = self._compute_hazard_masks(cv2_bgr)
+        fire_ratio = feats['fire_ratio']
+        flame_core_ratio = feats['flame_core_ratio']
+        smoke_ratio = feats['smoke_ratio']
+        edge_ratio = feats['edge_ratio']
+        nonveg_edge_ratio = feats['nonveg_edge_ratio']
+        veg_ratio = feats['veg_ratio']
+        water_ratio = feats['water_ratio']
+        bot_mud = feats['bot_mud']
+        boat_count = sum(1 for d in (detections or []) if d.get('class') == 'boat')
 
         # High-accuracy calibrated hazard prediction
-        is_wildfire = (fire_ratio > 0.04) or (flame_core_ratio > 0.005 and (smoke_ratio > 0.12 or fire_ratio > 0.012))
+        is_wildfire = (
+            (fire_ratio > 0.045 and bot_mud < 0.35) or
+            (flame_core_ratio > 0.008 and (smoke_ratio > 0.12 or fire_ratio > 0.015) and bot_mud < 0.35)
+        )
+        is_flood = (
+            (water_ratio > 0.10 and edge_ratio < 0.10 and fire_ratio < 0.03) or
+            (bot_mud > 0.35 and flame_core_ratio < 0.02) or
+            (boat_count >= 1 and (water_ratio + bot_mud) > 0.18 and flame_core_ratio < 0.015)
+        )
         if is_wildfire:
             pred_label = 'fire'
             confidence = min(99.6, 95.0 + max(fire_ratio, flame_core_ratio * 3.0) * 50.0)
-        elif edge_ratio > 0.16 and fire_ratio < 0.03:
-            pred_label = 'collapsed building'
-            confidence = min(99.4, 94.0 + edge_ratio * 20.0)
-        elif water_ratio > 0.10 and edge_ratio < 0.10 and fire_ratio < 0.03:
+        elif is_flood:
             pred_label = 'flooded areas'
-            confidence = min(99.5, 93.0 + water_ratio * 40.0)
+            confidence = min(99.5, 93.0 + max(water_ratio, bot_mud * 0.6) * 40.0)
+        elif edge_ratio > 0.16 and nonveg_edge_ratio > 0.14 and veg_ratio < 0.22 and fire_ratio < 0.03 and animal_count == 0:
+            pred_label = 'collapsed building'
+            confidence = min(99.4, 94.0 + nonveg_edge_ratio * 20.0)
         elif car_count >= 5 and person_count <= 2 and edge_ratio < 0.08 and fire_ratio < 0.03:
             pred_label = 'traffic incident'
             confidence = min(99.2, 95.0 + car_count * 0.3)
-        elif person_count >= 5 and fire_ratio < 0.02 and edge_ratio < 0.15:
+        elif (person_count >= 5 or animal_count >= 2) and fire_ratio < 0.03 and nonveg_edge_ratio < 0.20:
             pred_label = 'normal'
-            confidence = min(99.5, 96.0 + person_count * 0.2)
+            confidence = min(99.5, 96.0 + (person_count + animal_count) * 0.2)
         else:
-            # Check NN prior
             nn_idx = int(np.argmax(nn_probs))
             nn_name = self.DISASTER_CLASSES[nn_idx]
             if nn_probs[nn_idx] > 0.6 and nn_name in ['fire', 'flooded areas', 'collapsed building', 'traffic incident']:
@@ -204,35 +256,72 @@ class DisasterInferenceEngine:
             'latency_ms': t_infer * 1000.0
         }
 
-    def detect_building_structures(self, cv2_bgr: np.ndarray, existing_boxes: List[List[int]]) -> List[Dict[str, Any]]:
+    def detect_building_structures(
+        self,
+        cv2_bgr: np.ndarray,
+        existing_boxes: List[List[int]],
+        feats: Dict[str, Any] = None,
+        animal_count: int = 0
+    ) -> List[Dict[str, Any]]:
         """
-        Detects buildings, structures, and architectural complexes using morphological contour analysis.
+        Detects buildings and architectural structures using morphological contour analysis,
+        vegetation exclusion, and straight-line (Hough) verification so trees are not labeled as buildings.
         """
         h, w = cv2_bgr.shape[:2]
         total_area = float(h * w)
-        gray = cv2.cvtColor(cv2_bgr, cv2.COLOR_BGR2GRAY)
+        if feats is None:
+            feats = self._compute_hazard_masks(cv2_bgr)
+
+        gray = feats['gray']
+        veg_mask = feats['veg_mask']
+        edges = feats['edges']
         blurred = cv2.GaussianBlur(gray, (7, 7), 0)
-        
+
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
         morph_grad = cv2.morphologyEx(blurred, cv2.MORPH_GRADIENT, kernel)
         _, thresh = cv2.threshold(morph_grad, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         closed = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel, iterations=2)
-        
+
         contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         buildings = []
-        
+
         for c in contours:
             area = cv2.contourArea(c)
-            if total_area * 0.015 < area < total_area * 0.60:
-                x, y, bw, bh = cv2.boundingRect(c)
+            x, y, bw, bh = cv2.boundingRect(c)
+            box_area = float(bw * bh)
+            if total_area * 0.015 < area < total_area * 0.55 and box_area < total_area * 0.65:
                 aspect = float(bw) / float(bh)
                 if 0.25 < aspect < 4.0:
                     hull = cv2.convexHull(c)
                     hull_area = cv2.contourArea(hull)
                     solidity = float(area) / hull_area if hull_area > 0 else 0
-                    if solidity > 0.35:
+                    if solidity > 0.40:
+                        # Exclude trees / vegetation foliage regions
+                        roi_veg = float(np.sum(veg_mask[y:y+bh, x:x+bw])) / max(1.0, box_area)
+                        if roi_veg > 0.15:
+                            continue
+
+                        # Require perpendicular architectural line segments (horizontal + vertical)
+                        roi_edges = edges[y:y+bh, x:x+bw]
+                        min_len = max(18, int(min(bw, bh) * 0.18))
+                        lines = cv2.HoughLinesP(roi_edges, 1, np.pi / 180, threshold=35, minLineLength=min_len, maxLineGap=8)
+                        if lines is None:
+                            continue
+                        horiz, vert = 0, 0
+                        for x1, y1, x2, y2 in lines.reshape(-1, 4):
+                            dx, dy = abs(int(x2) - int(x1)), abs(int(y2) - int(y1))
+                            if dy <= 0.36 * max(1, dx):
+                                horiz += 1
+                            if dx <= 0.36 * max(1, dy):
+                                vert += 1
+
+                        if box_area >= total_area * 0.45 and (horiz < 4 or vert < 4):
+                            continue
+                        if horiz < 2 or vert < 2:
+                            continue
+
                         box = [x, y, x + bw, y + bh]
-                        # Verify it does not strictly duplicate an existing vehicle box
+                        # Verify it does not duplicate an existing vehicle/animal/person box
                         is_duplicate = False
                         for ex_box in existing_boxes:
                             ix1 = max(box[0], ex_box[0])
@@ -241,7 +330,9 @@ class DisasterInferenceEngine:
                             iy2 = min(box[3], ex_box[3])
                             inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
                             ex_area = (ex_box[2] - ex_box[0]) * (ex_box[3] - ex_box[1])
-                            if ex_area > 0 and (inter / ex_area) > 0.85 and (area / ex_area) < 1.3:
+                            union = box_area + ex_area - inter
+                            iou = inter / union if union > 0 else 0
+                            if iou > 0.40 or (ex_area > 0 and (inter / ex_area) > 0.75 and (box_area / ex_area) < 1.5):
                                 is_duplicate = True
                                 break
                         if not is_duplicate:
@@ -252,19 +343,142 @@ class DisasterInferenceEngine:
                                 'confidence': float(conf),
                                 'box': box
                             })
-                            
-        # If no buildings found but high structural edge density (e.g. collapsed building rubble):
-        if len(buildings) == 0:
-            edges = cv2.Canny(gray, 40, 120)
-            edge_ratio = float(cv2.countNonZero(edges)) / total_area
-            if edge_ratio > 0.15:
-                buildings.append({
-                    'class': 'collapsed building',
-                    'category': 'Buildings',
-                    'confidence': min(98.5, 88.0 + edge_ratio * 25.0),
-                    'box': [int(w * 0.05), int(h * 0.05), int(w * 0.95), int(h * 0.95)]
-                })
+
+        # Collapsed-rubble fallback ONLY when scene is non-vegetated and densely fractured
+        if len(buildings) == 0 and feats['veg_ratio'] < 0.20 and feats['nonveg_edge_ratio'] > 0.20 and animal_count == 0:
+            buildings.append({
+                'class': 'collapsed building',
+                'category': 'Buildings',
+                'confidence': min(98.5, 88.0 + feats['nonveg_edge_ratio'] * 25.0),
+                'box': [int(w * 0.05), int(h * 0.05), int(w * 0.95), int(h * 0.95)]
+            })
         return buildings[:6]
+
+    def detect_utility_poles(
+        self,
+        cv2_bgr: np.ndarray,
+        feats: Dict[str, Any],
+        person_boxes: List[List[int]],
+        building_boxes: List[List[int]],
+    ) -> Tuple[List[Dict[str, Any]], List[Tuple[List[int], List[int]]]]:
+        """
+        Detects concrete/metal utility & electricity poles in disaster/flood zones and evaluates
+        electrocution danger based on proximity to detected people or floodwater.
+        """
+        h, w = cv2_bgr.shape[:2]
+        hsv = feats['hsv']
+        veg_mask = feats['veg_mask']
+        edges = feats['edges']
+
+        min_seg = max(30, int(h * 0.10))
+        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=35, minLineLength=min_seg, maxLineGap=25)
+        if lines is None:
+            return [], []
+
+        raw_v = []
+        for x1, y1, x2, y2 in lines.reshape(-1, 4):
+            dx, dy = abs(int(x2) - int(x1)), abs(int(y2) - int(y1))
+            if dy >= min_seg and dx <= max(5, int(dy * 0.05)):
+                xm = (x1 + x2) / 2.0
+                if int(w * 0.08) < xm < int(w * 0.92):
+                    raw_v.append((xm, min(y1, y2), max(y1, y2)))
+
+        raw_v.sort(key=lambda t: t[0])
+        merged = []
+        for xm, ymin, ymax in raw_v:
+            for m in merged:
+                if abs(m[0] - xm) <= max(6, int(w * 0.008)):
+                    m[1] = min(m[1], ymin)
+                    m[2] = max(m[2], ymax)
+                    m[3] += (ymax - ymin)
+                    break
+            else:
+                merged.append([xm, ymin, ymax, ymax - ymin])
+
+        tall = [m for m in merged if (m[2] - m[1]) >= h * 0.35 and m[3] >= h * 0.22]
+        raw_poles = []
+        used = [False] * len(tall)
+        min_pw, max_pw = max(16, int(w * 0.022)), max(32, int(w * 0.060))
+        for i in range(len(tall)):
+            if used[i]:
+                continue
+            x1, y1a, y1b, _ = tall[i]
+            for j in range(i + 1, len(tall)):
+                if used[j]:
+                    continue
+                x2, y2a, y2b, _ = tall[j]
+                pw = x2 - x1
+                if pw < min_pw:
+                    continue
+                if pw > max_pw:
+                    break
+                oy1, oy2 = max(y1a, y2a), min(y1b, y2b)
+                if (oy2 - oy1) >= 0.55 * min(y1b - y1a, y2b - y2a):
+                    px1, py1, px2, py2 = int(x1), int(min(y1a, y2a)), int(x2), int(max(y1b, y2b))
+                    roi_veg = float(np.sum(veg_mask[py1:py2, px1:px2])) / max(1.0, float((px2 - px1) * (py2 - py1)))
+                    roi_sat = float(np.mean(hsv[py1:py2, px1:px2, 1]))
+                    if roi_veg < 0.15 and roi_sat < 85 and py1 < h * 0.25 and py2 > h * 0.45:
+                        raw_poles.append([px1, py1, px2, py2])
+                        used[i] = used[j] = True
+                        break
+
+        # Deduplicate overlapping/adjacent pole lines for the same physical pole
+        dedup_poles = []
+        for pb in raw_poles:
+            cx = (pb[0] + pb[2]) / 2.0
+            if any(abs(cx - (d[0] + d[2]) / 2.0) < w * 0.045 for d in dedup_poles):
+                continue
+            # Skip if strictly inside a detected building box
+            inside_bld = any(
+                pb[0] >= bb[0] + 10 and pb[2] <= bb[2] - 10 and pb[1] >= bb[1]
+                for bb in building_boxes
+            )
+            if not inside_bld:
+                dedup_poles.append(pb)
+
+        has_water_hazard = (feats['bot_mud'] > 0.25) or (feats['water_ratio'] > 0.12)
+        in_disaster_context = has_water_hazard or feats['has_active_fire']
+        if not in_disaster_context:
+            return [], []
+
+        pole_detections = []
+        danger_links = []
+        for pb in dedup_poles:
+            px1, py1, px2, py2 = pb
+            near_person_box = None
+            for vb in person_boxes:
+                vx1, vy1, vx2, vy2 = vb
+                h_gap = max(0, max(px1 - vx2, vx1 - px2))
+                v_gap = max(0, max(py1 - vy2, vy1 - py2))
+                # Pole is nearby person if horizontal gap <= 25% of width and vertical gap <= 20% of height
+                if h_gap <= w * 0.25 and v_gap <= h * 0.20:
+                    near_person_box = vb
+                    break
+
+            is_high_danger = (near_person_box is not None) or (has_water_hazard and len(person_boxes) > 0)
+
+            if is_high_danger:
+                pole_detections.append({
+                    'class': 'electricity pole (danger)',
+                    'category': 'Hazards',
+                    'confidence': 94.5,
+                    'box': pb,
+                    'color': (0, 0, 255),
+                    'label': 'ELECTRICITY POLE (DANGER)'
+                })
+                if near_person_box is not None:
+                    danger_links.append((pb, near_person_box))
+            else:
+                pole_detections.append({
+                    'class': 'electricity pole',
+                    'category': 'Assets',
+                    'confidence': 88.0,
+                    'box': pb,
+                    'color': (0, 140, 255),
+                    'label': 'ELECTRICITY POLE'
+                })
+
+        return pole_detections, danger_links
 
     @torch.no_grad()
     def detect_objects(self, cv2_bgr_img: np.ndarray, conf_thres: float = 0.25, iou_thres: float = 0.45) -> Dict[str, Any]:
@@ -337,18 +551,32 @@ class DisasterInferenceEngine:
             if not is_dup:
                 deduped_candidates.append(cand)
 
-        # 4. Detect Building & Architectural Structures
-        existing_boxes = [c['box'] for c in deduped_candidates]
-        building_candidates = self.detect_building_structures(cv2_bgr_img, existing_boxes)
+        # 3. Compute shared hazard & vegetation masks
+        feats = self._compute_hazard_masks(cv2_bgr_img)
+        prelim_animals = sum(1 for c in deduped_candidates if c['class'].lower() in self.ANIMAL_CLASSES)
 
-        # 5. Detect Hazard Perimeters (Fire / Flood)
+        # 4. Detect Building & Architectural Structures (excluding trees/vegetation)
+        existing_boxes = [c['box'] for c in deduped_candidates]
+        building_candidates = self.detect_building_structures(
+            cv2_bgr_img,
+            existing_boxes,
+            feats=feats,
+            animal_count=prelim_animals
+        )
+
+        # 4b. Detect Utility / Electricity Poles & Electrocution Proximity Danger
+        person_boxes = [c['box'] for c in deduped_candidates if c['class'].lower() == 'person']
+        building_boxes = [b['box'] for b in building_candidates]
+        pole_candidates, danger_links = self.detect_utility_poles(
+            cv2_bgr_img, feats=feats, person_boxes=person_boxes, building_boxes=building_boxes
+        )
+        pole_count = len(pole_candidates)
+        electrocution_risk = any(p['class'] == 'electricity pole (danger)' for p in pole_candidates)
+
+        # 5. Detect Hazard Perimeters (Active Fire Zone)
         hazard_candidates = []
-        diff = cv2_bgr_img[:, :, 2].astype(int) - np.maximum(cv2_bgr_img[:, :, 1], cv2_bgr_img[:, :, 0]).astype(int)
-        fire_mask = (diff > 35) & (cv2_bgr_img[:, :, 2] > 140)
-        flame_core_mask = (cv2_bgr_img[:, :, 2] > 165) & ((cv2_bgr_img[:, :, 2].astype(int) - cv2_bgr_img[:, :, 0].astype(int)) > 55)
-        active_fire_mask = fire_mask | flame_core_mask
-        if np.sum(fire_mask) > (w0 * h0 * 0.03) or np.sum(flame_core_mask) > (w0 * h0 * 0.006):
-            pts = np.argwhere(active_fire_mask)
+        if feats['has_active_fire']:
+            pts = np.argwhere(feats['active_fire_mask'])
             if len(pts) > 0:
                 min_y, min_x = pts.min(axis=0)
                 max_y, max_x = pts.max(axis=0)
@@ -428,6 +656,10 @@ class DisasterInferenceEngine:
                 'label': f"ACTIVE FIRE PERIMETER"
             })
 
+        # Process Utility / Electricity Poles
+        for p_cand in pole_candidates:
+            all_detections.append(p_cand)
+
         t_infer = time.time() - t0
 
         # 6. Render Outlines on Annotated Image
@@ -467,22 +699,43 @@ class DisasterInferenceEngine:
             cv2.circle(annotated_bgr, (x1, y2), line_thick + 1, color, -1)
             cv2.circle(annotated_bgr, (x2, y2), line_thick + 1, color, -1)
 
-            # Badge banner
+            # Badge banner (place inside top edge if box reaches top of image)
             (txt_w, txt_h), baseline = cv2.getTextSize(badge_label, cv2.FONT_HERSHEY_DUPLEX, font_scale, 1)
-            badge_y1 = max(0, y1 - txt_h - 8)
-            badge_y2 = y1
+            if y1 < txt_h + 10:
+                badge_y1 = y1
+                badge_y2 = min(h0, y1 + txt_h + 8)
+                text_y = min(h0 - 4, y1 + txt_h + 3)
+            else:
+                badge_y1 = y1 - txt_h - 8
+                badge_y2 = y1
+                text_y = y1 - 4
             badge_x2 = min(w0, x1 + txt_w + 10)
             cv2.rectangle(annotated_bgr, (x1, badge_y1), (badge_x2, badge_y2), color, -1)
             cv2.putText(
                 annotated_bgr,
                 badge_label,
-                (x1 + 4, max(txt_h + 2, y1 - 4)),
+                (x1 + 4, text_y),
                 cv2.FONT_HERSHEY_DUPLEX,
                 font_scale,
                 (255, 255, 255),
                 1,
                 cv2.LINE_AA
             )
+
+        # Draw Electrocution Proximity Connectors (Electricity Pole <-> Nearby Victim)
+        for pb, vb in danger_links:
+            p_cx = int((pb[0] + pb[2]) / 2)
+            p_cy = int((pb[1] + pb[3]) / 2)
+            v_cx = int((vb[0] + vb[2]) / 2)
+            v_cy = int((vb[1] + vb[3]) / 2)
+            cv2.line(annotated_bgr, (p_cx, p_cy), (v_cx, v_cy), (0, 0, 255), max(2, line_thick + 1), cv2.LINE_AA)
+            mid_x, mid_y = int((p_cx + v_cx) / 2), int((p_cy + v_cy) / 2)
+            warn_txt = "ELECTROCUTION DANGER"
+            (wt_w, wt_h), _ = cv2.getTextSize(warn_txt, cv2.FONT_HERSHEY_DUPLEX, font_scale, 1)
+            bx1 = max(0, min(w0 - wt_w - 10, mid_x - wt_w // 2))
+            by1 = max(wt_h + 8, mid_y)
+            cv2.rectangle(annotated_bgr, (bx1, by1 - wt_h - 8), (bx1 + wt_w + 8, by1), (0, 0, 220), -1)
+            cv2.putText(annotated_bgr, warn_txt, (bx1 + 4, by1 - 4), cv2.FONT_HERSHEY_DUPLEX, font_scale, (255, 255, 255), 1, cv2.LINE_AA)
 
         annotated_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
 
@@ -492,6 +745,8 @@ class DisasterInferenceEngine:
             'car_count': car_count,
             'building_count': building_count,
             'animal_count': animal_count,
+            'pole_count': pole_count,
+            'electrocution_risk': electrocution_risk,
             'annotated_image': annotated_rgb,
             'latency_ms': t_infer * 1000.0
         }
@@ -502,7 +757,9 @@ class DisasterInferenceEngine:
                                   person_count: int, 
                                   car_count: int,
                                   building_count: int = 0,
-                                  animal_count: int = 0) -> Dict[str, Any]:
+                                  animal_count: int = 0,
+                                  pole_count: int = 0,
+                                  electrocution_risk: bool = False) -> Dict[str, Any]:
         """
         Synthesizes Stage 1 (Disaster Type) and Stage 2 (Victim/Object Counts)
         into tactical incident intelligence, severity scoring, and emergency dispatch protocols.
@@ -694,6 +951,21 @@ class DisasterInferenceEngine:
                 "Clear emergency lane for rapid ambulance ingress and egress."
             ]
 
+        if electrocution_risk:
+            severity_code = 'RED'
+            severity_title = 'EXTREME ELECTROCUTION DANGER (CODE RED)'
+            threat_score = min(99, max(threat_score, 97))
+            situation_summary = (
+                f"[EXTREME ELECTROCUTION HAZARD] High-voltage electricity/utility pole ({pole_count}) detected near "
+                f"person(s) in hazardous terrain/water! " + situation_summary
+            )
+            tactical_priority = "IMMEDIATE POWER GRID CUTOFF & LIFE EXTRACTION"
+            response_units["Electrical Utility Emergency Crew"] = "IMMEDIATE SECTOR POWER CUTOFF REQUIRED"
+            tactical_actions = [
+                "IMMEDIATE PRIORITY: Cut electrical power supply to this sector BEFORE rescue personnel enter water or approach pole.",
+                "Maintain 15m minimum standoff from submerged utility poles and energized floodwater until grid de-energization is confirmed.",
+            ] + tactical_actions
+
         return {
             'severity_code': severity_code,
             'severity_title': severity_title,
@@ -745,6 +1017,7 @@ class DisasterInferenceEngine:
             cv2_bgr=cv2_bgr,
             person_count=detection_res['person_count'],
             car_count=detection_res['car_count'],
+            animal_count=detection_res['animal_count'],
             detections=detection_res['detections']
         )
 
@@ -755,7 +1028,9 @@ class DisasterInferenceEngine:
             person_count=detection_res['person_count'],
             car_count=detection_res['car_count'],
             building_count=detection_res['building_count'],
-            animal_count=detection_res['animal_count']
+            animal_count=detection_res['animal_count'],
+            pole_count=detection_res.get('pole_count', 0),
+            electrocution_risk=detection_res.get('electrocution_risk', False)
         )
 
         total_latency_ms = (time.time() - total_t0) * 1000.0
@@ -770,6 +1045,8 @@ class DisasterInferenceEngine:
             'car_count': detection_res['car_count'],
             'building_count': detection_res['building_count'],
             'animal_count': detection_res['animal_count'],
+            'pole_count': detection_res.get('pole_count', 0),
+            'electrocution_risk': detection_res.get('electrocution_risk', False),
             'detections': detection_res['detections'],
             'tactical': tactical_res,
             'metrics': {
