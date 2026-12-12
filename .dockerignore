@@ -1,0 +1,10 @@
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.git/
+code/disaster_detection/clip_cache/
+code/victim_localization/torchvision_cache/
+report/
+presentation/
+*.log
