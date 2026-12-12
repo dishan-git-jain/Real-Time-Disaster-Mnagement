@@ -1,8 +1,10 @@
 import os
 import sys
+import base64
 import tempfile
 os.environ.setdefault("MPLCONFIGDIR", tempfile.gettempdir())
 import time
+from io import BytesIO
 from datetime import datetime
 from pathlib import Path
 import numpy as np
@@ -39,6 +41,298 @@ if css_path.exists():
 def get_inference_engine():
     return DisasterInferenceEngine()
 
+@st.cache_resource
+def get_live_camera_component():
+    cam_html = """
+    <div class="uav-cam-card">
+        <div class="uav-cam-header">
+            <span class="uav-cam-badge" id="cam-status">Initializing camera...</span>
+            <span class="uav-cam-meta" id="cam-mode-label">Mode: Auto</span>
+        </div>
+        <div class="uav-video-wrap">
+            <video id="uav-video" autoplay playsinline muted></video>
+            <div class="uav-error-box" id="uav-error" style="display:none;"></div>
+        </div>
+        <div class="uav-cam-controls">
+            <button type="button" class="uav-btn uav-btn-primary" id="btn-capture">📸 Take Photo</button>
+            <button type="button" class="uav-btn uav-btn-secondary" id="btn-flip">🔄 Flip Camera</button>
+            <button type="button" class="uav-btn uav-btn-secondary" id="btn-mirror">🪞 Mirror: OFF</button>
+            <button type="button" class="uav-btn uav-btn-ghost" id="btn-clear">🗑️ Clear</button>
+        </div>
+    </div>
+    """
+    cam_css = """
+    .uav-cam-card {
+        background: #FFFFFF;
+        border: 1px solid #E2E8F0;
+        border-radius: 12px;
+        padding: 14px;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .uav-cam-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-bottom: 10px;
+    }
+    .uav-cam-badge {
+        background: #EFF6FF;
+        color: #1D4ED8;
+        border: 1px solid #BFDBFE;
+        border-radius: 999px;
+        padding: 4px 12px;
+        font-size: 12px;
+        font-weight: 600;
+    }
+    .uav-cam-meta {
+        color: #64748B;
+        font-size: 12px;
+        font-weight: 500;
+    }
+    .uav-video-wrap {
+        position: relative;
+        width: 100%;
+        background: #0F172A;
+        border-radius: 10px;
+        overflow: hidden;
+        min-height: 260px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+    }
+    #uav-video {
+        width: 100%;
+        max-height: 460px;
+        object-fit: contain;
+        display: block;
+        transition: transform 0.15s ease;
+    }
+    .uav-error-box {
+        color: #FEF2F2;
+        background: rgba(220, 38, 38, 0.18);
+        border: 1px solid rgba(248, 113, 113, 0.45);
+        border-radius: 8px;
+        padding: 14px 18px;
+        margin: 16px;
+        font-size: 13px;
+        text-align: center;
+        max-width: 480px;
+    }
+    .uav-cam-controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin-top: 12px;
+    }
+    .uav-btn {
+        border: 1px solid #CBD5E1;
+        border-radius: 8px;
+        padding: 9px 16px;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: all 0.15s ease;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+    }
+    .uav-btn:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+    }
+    .uav-btn-primary {
+        background: #2563EB;
+        border-color: #2563EB;
+        color: #FFFFFF;
+    }
+    .uav-btn-primary:hover:not(:disabled) {
+        background: #1D4ED8;
+    }
+    .uav-btn-secondary {
+        background: #F8FAFC;
+        color: #0F172A;
+    }
+    .uav-btn-secondary:hover:not(:disabled) {
+        background: #E2E8F0;
+    }
+    .uav-btn-ghost {
+        background: #FFFFFF;
+        color: #475569;
+    }
+    .uav-btn-ghost:hover:not(:disabled) {
+        background: #F1F5F9;
+        color: #0F172A;
+    }
+    """
+    cam_js = """
+    export default function(component) {
+        const { parentElement, setTriggerValue } = component;
+        const video = parentElement.querySelector('#uav-video');
+        const statusEl = parentElement.querySelector('#cam-status');
+        const modeLabel = parentElement.querySelector('#cam-mode-label');
+        const errorBox = parentElement.querySelector('#uav-error');
+        const btnCapture = parentElement.querySelector('#btn-capture');
+        const btnFlip = parentElement.querySelector('#btn-flip');
+        const btnMirror = parentElement.querySelector('#btn-mirror');
+        const btnClear = parentElement.querySelector('#btn-clear');
+
+        let stream = null;
+        let active = true;
+        let facingMode = sessionStorage.getItem('uav_facing') || 'user';
+        let savedDeviceId = sessionStorage.getItem('uav_device_id') || '';
+        let mirrored = sessionStorage.getItem('uav_mirror') === 'true';
+
+        function applyMirrorUI() {
+            video.style.transform = mirrored ? 'scaleX(-1)' : 'scaleX(1)';
+            btnMirror.textContent = mirrored ? '🪞 Mirror: ON' : '🪞 Mirror: OFF';
+        }
+
+        function stopStream() {
+            if (stream) {
+                stream.getTracks().forEach((t) => t.stop());
+                stream = null;
+            }
+        }
+
+        async function getVideoInputs() {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+                return [];
+            }
+            const all = await navigator.mediaDevices.enumerateDevices();
+            return all.filter((d) => d.kind === 'videoinput');
+        }
+
+        async function startCamera(preferredDeviceId) {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                errorBox.style.display = 'block';
+                errorBox.textContent = 'Camera access unavailable in this browser context. Open via localhost or HTTPS.';
+                statusEl.textContent = 'Camera unavailable';
+                return;
+            }
+            stopStream();
+            errorBox.style.display = 'none';
+            statusEl.textContent = 'Starting camera...';
+
+            const videoConstraints = preferredDeviceId
+                ? { deviceId: { exact: preferredDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+                : { facingMode: { ideal: facingMode }, width: { ideal: 1280 }, height: { ideal: 720 } };
+
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+            } catch (err) {
+                if (preferredDeviceId) {
+                    try {
+                        stream = await navigator.mediaDevices.getUserMedia({
+                            video: { facingMode: { ideal: facingMode } },
+                            audio: false,
+                        });
+                    } catch (fallbackErr) {
+                        errorBox.style.display = 'block';
+                        errorBox.textContent = 'Unable to access camera: ' + (fallbackErr.message || fallbackErr.name);
+                        statusEl.textContent = 'Permission / device error';
+                        return;
+                    }
+                } else {
+                    errorBox.style.display = 'block';
+                    errorBox.textContent = 'Unable to access camera: ' + (err.message || err.name);
+                    statusEl.textContent = 'Permission / device error';
+                    return;
+                }
+            }
+
+            if (!active) {
+                stopStream();
+                return;
+            }
+
+            video.srcObject = stream;
+            const track = stream.getVideoTracks()[0];
+            const settings = track && track.getSettings ? track.getSettings() : {};
+            if (settings.deviceId) {
+                savedDeviceId = settings.deviceId;
+                sessionStorage.setItem('uav_device_id', savedDeviceId);
+            }
+            const devices = await getVideoInputs();
+            const camName = (track && track.label) ? track.label : 'Active Camera';
+            statusEl.textContent = 'Live (' + devices.length + (devices.length === 1 ? ' camera)' : ' cameras)');
+            modeLabel.textContent = camName + (facingMode === 'environment' ? ' [Rear]' : ' [Front]');
+            applyMirrorUI();
+        }
+
+        btnFlip.onclick = async () => {
+            btnFlip.disabled = true;
+            try {
+                const devices = await getVideoInputs();
+                facingMode = (facingMode === 'user') ? 'environment' : 'user';
+                sessionStorage.setItem('uav_facing', facingMode);
+
+                if (devices.length > 1) {
+                    const currentIdx = devices.findIndex((d) => d.deviceId === savedDeviceId);
+                    const nextIdx = (currentIdx >= 0 ? currentIdx + 1 : 0) % devices.length;
+                    const nextDevice = devices[nextIdx];
+                    savedDeviceId = nextDevice.deviceId;
+                    sessionStorage.setItem('uav_device_id', savedDeviceId);
+                    mirrored = false;
+                    sessionStorage.setItem('uav_mirror', 'false');
+                    await startCamera(savedDeviceId);
+                } else {
+                    // Single-camera devices (e.g. laptops with 1 webcam) flip orientation smoothly
+                    mirrored = !mirrored;
+                    sessionStorage.setItem('uav_mirror', mirrored ? 'true' : 'false');
+                    applyMirrorUI();
+                    modeLabel.textContent = 'Single webcam — flipped view (' + (mirrored ? 'Mirrored' : 'Normal') + ')';
+                }
+            } finally {
+                btnFlip.disabled = false;
+            }
+        };
+
+        btnMirror.onclick = () => {
+            mirrored = !mirrored;
+            sessionStorage.setItem('uav_mirror', mirrored ? 'true' : 'false');
+            applyMirrorUI();
+        };
+
+        btnCapture.onclick = () => {
+            if (!video.videoWidth || !video.videoHeight) return;
+            const canvas = document.createElement('canvas');
+            const scale = Math.min(1.0, 1280 / Math.max(video.videoWidth, video.videoHeight));
+            canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+            canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+            const ctx = canvas.getContext('2d');
+            if (mirrored) {
+                ctx.translate(canvas.width, 0);
+                ctx.scale(-1, 1);
+            }
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+            setTriggerValue('captured_frame', dataUrl);
+        };
+
+        btnClear.onclick = () => {
+            setTriggerValue('clear_frame', Date.now());
+        };
+
+        applyMirrorUI();
+        startCamera(savedDeviceId);
+
+        return () => {
+            active = false;
+            stopStream();
+        };
+    }
+    """
+    return st.components.v2.component(
+        "live_uav_camera",
+        html=cam_html,
+        css=cam_css,
+        js=cam_js,
+        isolate_styles=True,
+    )
+
 # Initialize Session State
 if "history" not in st.session_state:
     st.session_state["history"] = []
@@ -51,6 +345,9 @@ if "active_preset_name" not in st.session_state:
 
 if "uploaded_image" not in st.session_state:
     st.session_state["uploaded_image"] = None
+
+if "live_cam_image" not in st.session_state:
+    st.session_state["live_cam_image"] = None
 
 # Scenario Presets Metadata
 PRESETS_MAP = {
@@ -652,9 +949,23 @@ elif nav_choice == "Live Camera":
     cam_tabs = st.tabs(["📷 Capture Live Camera Frame", "📹 Real-Time UAV Aerial Flight Stream"])
     
     with cam_tabs[0]:
-        cam_img = st.camera_input("UAV Live Video Stream Capture")
-        if cam_img is not None:
-            pil_cam = Image.open(cam_img)
+        live_cam = get_live_camera_component()
+        cam_event = live_cam(
+            key="uav_live_camera",
+            on_captured_frame_change=lambda: None,
+            on_clear_frame_change=lambda: None,
+        )
+
+        captured_b64 = getattr(cam_event, "captured_frame", None)
+        if captured_b64 and "," in captured_b64:
+            img_bytes = base64.b64decode(captured_b64.split(",", 1)[1])
+            st.session_state["live_cam_image"] = Image.open(BytesIO(img_bytes)).convert("RGB")
+
+        if getattr(cam_event, "clear_frame", None):
+            st.session_state["live_cam_image"] = None
+
+        pil_cam = st.session_state.get("live_cam_image")
+        if pil_cam is not None:
             res = execute_pipeline(pil_cam)
             st.success(f"Analysis Complete: {res['disaster_type'].upper()} ({res['confidence']:.1f}%)")
             col_c1, col_c2 = st.columns(2)
